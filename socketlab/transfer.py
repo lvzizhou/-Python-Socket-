@@ -6,12 +6,11 @@ import os
 import re
 import socket
 import socketserver
-import struct
 import threading
 import time
 import uuid
 from pathlib import Path
-from .core import ExclusiveBind, exact, send_frame, recv_frame
+from .core import ExclusiveBind, send_frame, recv_frame
 
 CHUNK = 65536
 MAX_SIZE = 512 * 1024 * 1024
@@ -126,7 +125,8 @@ def rpc(host,port,token,request):
         if "error" in response: raise ValueError(response["error"])
         return response
 
-def pull(host,port,token,ident,dest,progress=lambda *a:None,cancel=lambda:False):
+def pull(host,port,token,ident,dest,progress=lambda *a:None,cancel=lambda:False,
+         rate_mib=0, interrupt_after=0, namespace=None):
     """Resume a partial file only if its server identity and content digest match."""
     dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
     with socket.create_connection((host,port),timeout=8) as sock:
@@ -135,20 +135,29 @@ def pull(host,port,token,ident,dest,progress=lambda *a:None,cancel=lambda:False)
         meta=rpc(host,port,token,{"op":"list"})["files"]
         meta=next((m for m in meta if m["id"]==ident),None)
         if meta is None: raise ValueError("远端文件不存在")
-        key=hashlib.sha256(f'{host}:{port}:{ident}:{meta["sha256"]}'.encode()).hexdigest()
+        identity=f'{namespace or (str(host)+":"+str(port))}:{ident}:{meta["sha256"]}'
+        key=hashlib.sha256(identity.encode()).hexdigest()
         part=dest/(key+".part");offset=part.stat().st_size if part.exists() else 0
         if offset>meta["size"]: part.unlink();offset=0
         send_frame(sock,json.dumps({"op":"get","id":ident,"offset":offset,"token":token}).encode())
         reply=json.loads(recv_frame(sock,16384))
         if "error" in reply: raise ValueError(reply["error"])
         if reply["file"]["sha256"]!=meta["sha256"]: raise ValueError("远端文件在传输前已变化")
-        done=offset;progress(done,meta["size"],offset)
+        if interrupt_after == -1: interrupt_after=max(1,(meta["size"]-offset)//2)
+        done=offset;started=time.perf_counter();progress(done,meta["size"],offset)
         with part.open("ab") as f:
             while done<meta["size"]:
                 if cancel(): raise InterruptedError("已取消，部分文件保留，可重新下载续传")
                 block=sock.recv(min(CHUNK,meta["size"]-done))
                 if not block: raise ConnectionError("下载中断，可重新下载续传")
                 f.write(block);done+=len(block);progress(done,meta["size"],offset)
+                if interrupt_after and done-offset>=interrupt_after and done<meta["size"]:
+                    raise ConnectionError("已按演示设置中断真实 Socket 接收；部分文件保留，点击续传可继续")
+                if rate_mib:
+                    wait=(done-offset)/(rate_mib*1024*1024)-(time.perf_counter()-started)
+                    while wait>0:
+                        if cancel(): raise InterruptedError("已取消，部分文件保留，可重新下载续传")
+                        time.sleep(min(.03,wait));wait=(done-offset)/(rate_mib*1024*1024)-(time.perf_counter()-started)
         if digest(part)!=meta["sha256"]:
             part.unlink(missing_ok=True);raise ValueError("文件校验失败，已删除不可信的部分文件，请重试")
         target=dest/(ident[:8]+"-"+safe_name(meta["name"]))

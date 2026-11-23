@@ -1,4 +1,8 @@
 @echo off
 cd /d "%~dp0"
-python -m socketlab
+if exist "D:\python\python.exe" (
+  "D:\python\python.exe" -m socketlab
+) else (
+  python -m socketlab
+)
 pause

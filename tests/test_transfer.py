@@ -31,13 +31,55 @@ class TransferTests(unittest.TestCase):
         import time
         manager=Manager(self.root/'workspace')
         try:
-            job_id=manager.launch('pull',{'host':self.host,'port':self.port,'token':'test-password','file_id':self.meta['id']})['job_id']
+            local=manager.catalog.import_file(self.source)
+            job_id=manager.launch('pull',{'file_id':local['id']})['job_id']
             deadline=time.monotonic()+8
             while manager.jobs[job_id]['state'] in ('queued','running') and time.monotonic()<deadline:time.sleep(.02)
             job=manager.jobs[job_id]
             self.assertEqual(job['state'],'done',job)
             self.assertTrue(job['result']['verified'])
             self.assertNotIn('test-password',manager.history.read_text(encoding='utf-8'))
+        finally:manager.close()
+
+    def test_local_manager_auto_service_interrupt_resume_and_duplicate(self):
+        import time
+        manager=Manager(self.root/'single-pc')
+        def wait(ident):
+            end=time.monotonic()+8
+            while manager.jobs[ident]['state'] in ('queued','running') and time.monotonic()<end:time.sleep(.01)
+            return manager.jobs[ident]
+        try:
+            self.assertTrue(manager.snapshot()['service']['running'])
+            local=manager.catalog.import_file(self.source)
+            first=manager.launch('pull',{'file_id':local['id'],'profile':'interrupt','rate_mib':1})['job_id']
+            with self.assertRaises(ValueError):manager.launch('pull',{'file_id':local['id']})
+            self.assertEqual(wait(first)['state'],'error')
+            second=manager.launch('pull',{'file_id':local['id']})['job_id']
+            result=wait(second)
+            self.assertEqual(result['state'],'done',result)
+            self.assertGreater(result['result']['resumed_bytes'],0)
+            self.assertEqual(digest(manager.downloads/result['result']['saved_as']),digest(self.source))
+            self.assertEqual(len(manager.snapshot()['received']),1)
+        finally:manager.close()
+
+    def test_resume_after_manager_restart_and_shutdown_cleanup(self):
+        import time
+        workspace=self.root/'restart'
+        manager=Manager(workspace)
+        local=manager.catalog.import_file(self.source)
+        ident=manager.launch('pull',{'file_id':local['id'],'rate_mib':1})['job_id']
+        deadline=time.monotonic()+5
+        while manager.jobs[ident]['done']<65536 and time.monotonic()<deadline:time.sleep(.01)
+        manager.close()
+        self.assertFalse(any(t.is_alive() for t in manager.threads))
+        self.assertEqual(manager.jobs[ident]['state'],'cancelled')
+        manager=Manager(workspace)
+        try:
+            ident=manager.launch('pull',{'file_id':local['id']})['job_id']
+            deadline=time.monotonic()+5
+            while manager.jobs[ident]['state'] in ('queued','running') and time.monotonic()<deadline:time.sleep(.01)
+            self.assertEqual(manager.jobs[ident]['state'],'done',manager.jobs[ident])
+            self.assertGreater(manager.jobs[ident]['result']['resumed_bytes'],0)
         finally:manager.close()
 
     def test_bad_token(self):
