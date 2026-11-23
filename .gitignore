@@ -4,3 +4,4 @@ __pycache__/
 results/
 *.log
 evidence/captures/windows-scenarios.pcapng
+runtime/
