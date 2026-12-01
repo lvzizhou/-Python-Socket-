@@ -301,4 +301,4 @@ python -m unittest discover -s tests -v
 
 当前没有 TLS、完整账号权限体系、跨进程服务编排、持久任务调度或分块差异修复。请求去重和活跃任务状态属于当前进程，重启后清空；磁盘部分文件、发送目录及终态历史保留。SHA 不一致时拒绝发布并重新接收，不会自动只修补损坏块。
 
-V2 保留在 [`v2` 分支](https://github.com/lvzizhou/-Python-Socket-/tree/v2)。V3 保存在 [`v3` 分支](https://github.com/lvzizhou/-Python-Socket-/tree/v3)，同时作为 `main` 的最新版本。可从 [V3 分支下载 ZIP](https://github.com/lvzizhou/-Python-Socket-/archive/refs/heads/v3.zip)。
+本目录为 V3 版本，V2 保留在 [`v2` 分支](https://github.com/lvzizhou/-Python-Socket-/tree/v2)。V3 当前保存在独立的本地 `v3` 分支，发布到 GitHub 时可同时更新 `main`，并继续保留 `v2`。
