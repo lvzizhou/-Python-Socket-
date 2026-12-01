@@ -47,9 +47,12 @@ class ExclusiveBind:
 
 class TCPServer(ExclusiveBind, socketserver.ThreadingTCPServer):
     daemon_threads = True
+    request_queue_size = 32
 
 class UDPServer(ExclusiveBind, socketserver.ThreadingUDPServer):
     daemon_threads = True
+    # UDP has no TIME_WAIT; address reuse can route probes to another listener.
+    allow_reuse_address = False
 
 class TCPHandler(socketserver.BaseRequestHandler):
     def handle(self):
