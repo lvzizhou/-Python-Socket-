@@ -395,6 +395,7 @@ def pull(host, port, token, ident, dest, progress=lambda *a: None, cancel=lambda
         start = time.perf_counter()
         actual = digest(part)
         metrics["verify_ms"] = round((time.perf_counter() - start) * 1000, 3)
+        cancelled()
         metric_update()
         if actual != meta["sha256"]:
             part.unlink(missing_ok=True)
