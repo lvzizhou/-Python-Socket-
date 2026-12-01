@@ -163,7 +163,7 @@ def serve(port,data,open_browser=True):
     try: server=ThreadingHTTPServer(("127.0.0.1",port),handler_for(manager))
     except Exception: manager.close();raise
     print(f"SocketLab V2 控制台：http://127.0.0.1:{port}")
-    print("本机客户端与文件服务已自动启动；无需 IP、口令或第二台电脑。Ctrl+C 退出。")
+    print("客户端与文件服务已自动启动。请在网页导入文件并开始传输，Ctrl+C 退出。")
     if open_browser:
         import webbrowser
         threading.Timer(.5,lambda:webbrowser.open(f"http://127.0.0.1:{port}")).start()
