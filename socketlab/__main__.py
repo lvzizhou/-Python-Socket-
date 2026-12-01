@@ -4,7 +4,7 @@ from pathlib import Path
 from .core import Lab,SCENARIOS
 
 def main():
-    parser=argparse.ArgumentParser(description="SocketLab V2：真实文件传输与网络诊断")
+    parser=argparse.ArgumentParser(description="SocketLab V3：文件传输、任务诊断与自动恢复")
     parser.add_argument("--port",type=int,default=8090,help="本机网页端口")
     parser.add_argument("--data",default=str(Path(__file__).resolve().parents[1]/"runtime"))
     parser.add_argument("--no-browser",action="store_true")

@@ -1,76 +1,22 @@
 """Local dashboard API. The control interface never binds to the LAN."""
 import json
-import secrets
 import threading
-import time
 import uuid
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit,unquote
-from .core import Lab,SCENARIOS
-from .transfer import Catalog,FileService,MAX_SIZE,digest,pull
+from .transfer import MAX_SIZE,digest
 
 ROOT=Path(__file__).resolve().parents[1]
 
-class Manager:
-    def __init__(self,root,file_port=0):
-        self.root=Path(root);self.catalog=Catalog(self.root/"shared")
-        self.downloads=self.root/"downloads";self.downloads.mkdir(parents=True,exist_ok=True)
-        self.jobs={};self.lock=threading.RLock();self.lab=Lab();self.threads=[];self.closing=False
-        self.token=secrets.token_hex(24)
-        self.service=FileService(self.catalog,port=file_port,token=self.token)
-        self.history=self.root/"history.jsonl"
-    def snapshot(self):
-        with self.lock:
-            return {"service":{"running":bool(self.service),"address":list(self.service.address) if self.service else None},"files":self.catalog.list(),"jobs":[dict(v) for v in self.jobs.values()],"scenarios":SCENARIOS,
-                    "received":[{"name":p.name,"size":p.stat().st_size} for p in self.downloads.iterdir() if p.is_file() and not p.name.endswith(".part")]}
-    def launch(self,kind,args):
-        ident=uuid.uuid4().hex[:12]
-        job={"id":ident,"kind":kind,"state":"queued","created":time.time(),"done":0,"total":0,"percent":0,"mbps":0,"cancel":False}
-        with self.lock:
-            if self.closing: raise ValueError("平台正在退出")
-            if kind=="pull":
-                meta,_=self.catalog.get(args["file_id"])
-                job.update(file_id=meta["id"],name=meta["name"],total=meta["size"],rate_mib=float(args.get("rate_mib",0)),profile=args.get("profile","normal"))
-                if job["rate_mib"] not in (0,1,4,16): raise ValueError("限速设置无效")
-                if job["profile"] not in ("normal","interrupt"): raise ValueError("传输模式无效")
-                if any(j.get("file_id")==meta["id"] and j["state"] in ("queued","running") for j in self.jobs.values()): raise ValueError("这个文件正在传输，请等待完成或先取消")
-            elif kind!="experiment": raise ValueError("任务类型无效")
-            if sum(j["state"] in ("queued","running") for j in self.jobs.values())>=4: raise ValueError("最多同时运行 4 个任务")
-            self.jobs[ident]=job
-        def worker():
-            start=time.perf_counter()
-            def progress(done,total,offset):
-                with self.lock: job.update(done=done,total=total,percent=round(done*100/total,1) if total else 100,resumed_bytes=offset,mbps=round((done-offset)*8/max(time.perf_counter()-start,.001)/1e6,2))
-            try:
-                with self.lock: job["state"]="running"
-                if kind=="experiment":
-                    if not self.lab.lock.acquire(blocking=False): raise ValueError("已有故障实验在运行")
-                    try: result=self.lab.run(args.get("scenario","baseline"),int(args.get("clients",3)))
-                    finally: self.lab.lock.release()
-                else:
-                    host,port=self.service.address
-                    cutoff=-1 if job["profile"]=="interrupt" else 0
-                    result=pull(host,port,self.token,args["file_id"],self.downloads,progress,
-                                lambda:job["cancel"],rate_mib=job["rate_mib"],interrupt_after=cutoff,namespace="local-workspace")
-                with self.lock: job.update(state="done",percent=100,result=result,elapsed=round(time.perf_counter()-start,3))
-            except Exception as exc:
-                with self.lock: job.update(state="cancelled" if isinstance(exc,InterruptedError) else "error",error=str(exc),elapsed=round(time.perf_counter()-start,3))
-            finally:
-                with self.lock:
-                    try:
-                        with self.history.open("a",encoding="utf-8") as f: f.write(json.dumps(job,ensure_ascii=False)+"\n")
-                    except OSError: pass
-        thread=threading.Thread(target=worker,daemon=True)
-        self.threads.append(thread);thread.start()
-        return {"job_id":ident}
-    def close(self):
-        with self.lock:
-            self.closing=True
-            for job in self.jobs.values(): job["cancel"]=True
-        for thread in self.threads: thread.join(timeout=25)
-        if self.service: self.service.close()
-        self.lab.stop()
+from .manager import Manager
+
+
+def _last_history(path):
+    from collections import deque
+    with path.open(encoding="utf-8") as f:
+        return deque(f,maxlen=100)
+
 
 def handler_for(manager):
     class Handler(SimpleHTTPRequestHandler):
@@ -93,7 +39,7 @@ def handler_for(manager):
             if path=="/api/history":
                 rows=[]
                 if manager.history.exists():
-                    for line in manager.history.read_text(encoding="utf-8").splitlines()[-100:]:
+                    for line in _last_history(manager.history):
                         try:rows.append(json.loads(line))
                         except ValueError:pass
                 self.json(200,{"history":rows});return
@@ -143,26 +89,22 @@ def handler_for(manager):
                         self.json(200,{"file":meta})
                     finally:temp.unlink(missing_ok=True)
                 elif self.path=="/api/jobs":
-                    kind=args.get("kind")
-                    if kind not in ("pull","experiment"):raise ValueError("任务类型无效")
-                    if kind=="experiment" and not 1<=int(args.get("clients",3))<=10:raise ValueError("并发数应为 1–10")
-                    self.json(202,manager.launch(kind,args))
+                    self.json(202,manager.launch(args.get("kind"),args))
                 elif self.path=="/api/cancel":
-                    with manager.lock:
-                        job=manager.jobs.get(args.get("id"))
-                        if not job:raise ValueError("任务不存在")
-                        if job["kind"]=="experiment":raise ValueError("实验任务会自行结束")
-                        job["cancel"]=True
-                    self.json(200,{"ok":True})
+                    self.json(200,manager.cancel(args.get("id")))
+                elif self.path=="/api/service":
+                    self.json(200,{"service":manager.service_action(args.get("action"))})
+                elif self.path=="/api/diagnose":
+                    self.json(200,{"diagnosis":manager.diagnose(args.get("id"))})
                 else:self.json(404,{"error":"接口不存在"})
-            except (ValueError,KeyError,TypeError,OSError) as exc:self.json(400,{"error":str(exc)})
+            except (ValueError,KeyError,TypeError,OSError) as exc:self.json(400,{"error":str(exc),"code":getattr(exc,"code","INVALID_REQUEST")})
     return Handler
 
 def serve(port,data,open_browser=True):
     manager=Manager(data)
     try: server=ThreadingHTTPServer(("127.0.0.1",port),handler_for(manager))
     except Exception: manager.close();raise
-    print(f"SocketLab V2 控制台：http://127.0.0.1:{port}")
+    print(f"SocketLab V3 控制台：http://127.0.0.1:{port}")
     print("客户端与文件服务已自动启动。请在网页导入文件并开始传输，Ctrl+C 退出。")
     if open_browser:
         import webbrowser

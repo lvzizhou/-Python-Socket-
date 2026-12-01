@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
-const activeStates = new Set(['queued', 'running']);
-const pendingFiles = new Set(), observedStates = new Map();
+const activeStates = new Set(['queued', 'running', 'retry_wait']);
+const pendingFiles = new Set(), observedStates = new Map(), diagnosingJobs = new Set();
 const scenarioNames = {
   baseline: '正常通信 / 基线', tcp_off: 'F1 · TCP 服务停止', delay: 'F2 · 应用响应延迟',
   udp_loss: 'F3 · UDP 应用层丢包', dns_wrong: 'F4 · DNS 错误解析',
@@ -22,7 +22,7 @@ const desc = {
 };
 let online = false, snapshot = {files: [], jobs: [], received: []}, refreshPromise = null;
 let latestExperiment = '', displayedScenario = '', jobFilter = 'all', initialized = false;
-let uploading = false, demoBusy = false, experimentBusy = false, historyBusy = false, toastTimer;
+let uploading = false, demoBusy = false, experimentBusy = false, historyBusy = false, serviceBusy = false, toastTimer;
 
 function text(tag, value, cls) {
   const element = document.createElement(tag);
@@ -57,10 +57,11 @@ async function api(path, body) {
       body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal: controller.signal
     });
     const data = await response.json();
-    if (!response.ok) throw Error(data.error || '请求失败');
+    if (!response.ok) { const error = Error(data.error || '请求失败'); error.code = data.code; error.httpStatus = response.status; throw error; }
     return data;
   } catch (error) {
-    if (error.name === 'AbortError') throw Error('后端响应超时，请确认启动平台的命令窗口仍在运行。');
+    if (error.name === 'AbortError') { const timeoutError = Error('后端响应超时，请确认启动平台的命令窗口仍在运行。'); timeoutError.network = true; throw timeoutError; }
+    if (error instanceof TypeError) error.network = true;
     throw error;
   } finally { clearTimeout(timeout); }
 }
@@ -75,7 +76,7 @@ function saveLink(name) {
 }
 function stateName(job) {
   if (job.cancel && activeStates.has(job.state)) return '正在取消';
-  return {queued: '排队中', running: '运行中', done: '已完成', error: '中断 / 失败', cancelled: '已取消'}[job.state] || job.state;
+  return {queued: '准备中', running: '运行中', retry_wait: '等待自动恢复', done: '已完成', error: '中断 / 失败', cancelled: '已取消'}[job.state] || job.state;
 }
 function activeFileIds() {
   return new Set(snapshot.jobs.filter(j => activeStates.has(j.state) && j.file_id).map(j => j.file_id));
@@ -92,6 +93,11 @@ function updateControls() {
     $('dropzone').dataset.uploading = String(uploading || demoBusy);
     $('dropzone').setAttribute('aria-disabled', String(!online || uploading || demoBusy));
   }
+  if ($('service-start')) {
+    $('service-start').disabled = !online || serviceBusy || Boolean(snapshot.service?.running);
+    $('service-stop').disabled = !online || serviceBusy || !snapshot.service?.running;
+  }
+  for (const button of document.querySelectorAll('[data-diagnose-job]')) button.disabled = !online || diagnosingJobs.has(button.dataset.diagnoseJob);
   renderFiles(snapshot.files, snapshot.jobs);
   const active = activeFileIds();
   for (const button of document.querySelectorAll('[data-resume-file]')) {
@@ -129,7 +135,7 @@ async function transfer(id, resume = false) {
   if (!online) { notice('后端未连接，请先运行“启动平台.bat”。', true); return; }
   pendingFiles.add(id); updateControls();
   try {
-    await api('jobs', {kind: 'pull', file_id: id, rate_mib: Number($('rate').value), profile: resume ? 'normal' : $('profile').value});
+    await createJob({kind: 'pull', file_id: id, rate_mib: Number($('rate').value), profile: resume ? 'normal' : $('profile').value, auto_retry: $('auto-retry').checked});
     selectFilter('all');
     notice(resume ? '续传任务已启动。将从已有断点继续，完成后校验整个文件。' : 'TCP 传输已启动，请在任务中心查看进度。');
     await refresh(true); scrollTo('tasks');
@@ -148,8 +154,10 @@ function renderJob(job) {
     const progressRow = text('div', '', 'task-progress'); progressRow.append(progress, text('span', '', 'progress-value'));
     card.append(head, progressRow, text('div', '', 'taskmeta'), text('div', '', 'jobresult'), text('div', '', 'actions'));
     $('jobs').prepend(card);
+    if (job.kind === 'pull') createObservationPanels(card);
   }
   card.dataset.state = job.state;
+  if (job.kind === 'pull') renderObservations(card, job);
   card.querySelector('.task-heading b').textContent = job.kind === 'experiment' ? '故障实验 · ' + (scenarioNames[job.result?.scenario] || '正在收集观测') : job.name;
   const state = card.querySelector('.state'); state.textContent = stateName(job); state.className = 'state status-' + job.state;
   card.querySelector('.task-progress').hidden = job.kind === 'experiment';
@@ -160,7 +168,9 @@ function renderJob(job) {
   const chips = job.kind === 'experiment' ? ['实测 TCP / UDP / DNS', ...(job.elapsed ? ['用时 ' + job.elapsed + ' s'] : [])] : [
     size(job.done) + ' / ' + size(job.total), job.mbps + ' Mbps',
     job.rate_mib ? '限速 ' + job.rate_mib + ' MiB/s' : '不限速',
-    ...(job.resumed_bytes ? ['已有断点 ' + size(job.resumed_bytes)] : [])
+    ...(job.resumed_bytes ? ['已有断点 ' + size(job.resumed_bytes)] : []),
+    ...(job.auto_retry ? ['自动恢复已开启'] : ['手动恢复']),
+    ...(job.retry_count ? ['重试 ' + job.retry_count + ' 次'] : [])
   ];
   const metaSignature = JSON.stringify(chips);
   if (meta.dataset.signature !== metaSignature) {
@@ -208,8 +218,103 @@ function renderJob(job) {
       const button = text('button', '查看诊断', 'secondary compact'); button.type = 'button';
       button.onclick = () => { displayExperiment(job.result); scrollTo('result'); }; actions.append(button);
     }
+    if (job.kind === 'pull' && !activeStates.has(job.state)) {
+      const diagnose = text('button', diagnosingJobs.has(job.id) ? '正在检查…' : '诊断此任务', 'secondary compact diagnose-button');
+      diagnose.type = 'button'; diagnose.dataset.diagnoseJob = job.id; diagnose.onclick = () => diagnoseJob(job.id); actions.append(diagnose);
+    }
   }
 }
+const stageNames = {queued: '准备任务', connect: '连接服务', metadata: '读取元数据', request: '确认续传偏移', receive: '接收文件', verify: '完整性校验', publish: '发布接收成果', retry: '等待重试', retry_wait: '等待重试', done: '校验完成', cancelled: '已取消'};
+function requestId() {
+  return globalThis.crypto?.randomUUID ? crypto.randomUUID() : 'web-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+async function createJob(args) {
+  const body = {...args, request_id: requestId()};
+  try { return await api('jobs', body); }
+  catch (error) {
+    if (!error.network) throw error;
+    notice('创建任务响应未确认，正在使用同一请求编号查询 / 重试，避免重复创建。');
+    await new Promise(resolve => setTimeout(resolve, 500));
+    try { return await api('jobs', body); }
+    catch (retryError) {
+      if (retryError.network) throw Error('任务创建结果暂未确认。请先查看任务中心，勿连续提交；请求编号：' + body.request_id);
+      throw retryError;
+    }
+  }
+}
+function createObservationPanels(card) {
+  const phase = text('div', '', 'task-phase'); phase.append(text('span', '', 'phase-label'), text('small', '', 'phase-context'));
+  const observations = text('div', '', 'task-observations');
+  const metrics = text('details', '', 'task-metrics'); metrics.append(text('summary', '关键通信指标'), text('div', '', 'transfer-metrics'));
+  const timeline = text('details', '', 'task-timeline'); timeline.append(text('summary', '通信事件时间线'), text('ol', '', 'event-list'));
+  const diagnosis = text('section', '', 'task-diagnosis'); diagnosis.hidden = true; diagnosis.setAttribute('aria-label', '当前任务诊断');
+  observations.append(metrics, timeline, diagnosis); card.insertBefore(phase, card.querySelector('.task-progress')); card.insertBefore(observations, card.querySelector('.actions'));
+}
+function renderObservations(card, job) {
+  if (!card.querySelector('.task-observations')) createObservationPanels(card);
+  const stage = stageNames[job.stage] || (job.state === 'done' ? '校验完成' : stateName(job));
+  card.querySelector('.phase-label').textContent = stage;
+  const remaining = job.retry_at ? Math.max(0, Math.ceil(job.retry_at - Date.now() / 1000)) : null;
+  card.querySelector('.phase-context').textContent = job.state === 'retry_wait' ? '第 ' + (job.retry_count || 1) + ' 次恢复' + (remaining === null ? '' : ' · 约 ' + remaining + ' 秒后重试') :
+    '请求 ' + (job.request_id || '—') + (job.error_code ? ' · ' + job.error_code : '');
+  const values = job.metrics || job.result?.metrics || {}, metricsRoot = card.querySelector('.transfer-metrics');
+  const ms = value => typeof value === 'number' ? value.toFixed(2) + ' ms' : '—';
+  const entries = [['TCP 连接', ms(values.connect_ms)], ['元数据查询', ms(values.metadata_ms)], ['请求到首字节', ms(values.first_byte_ms)], ['正文接收', ms(values.receive_ms)], ['整文件校验', ms(values.verify_ms)], ['恢复耗时', ms(values.recovery_ms)], ['本任务累计接收', typeof values.total_received_bytes === 'number' ? size(values.total_received_bytes) : '—'], ['尝试 / 重试', (job.attempts || 0) + ' / ' + (job.retry_count || 0)]];
+  const metricKey = JSON.stringify(entries);
+  if (metricsRoot.dataset.signature !== metricKey) {
+    metricsRoot.dataset.signature = metricKey; metricsRoot.replaceChildren();
+    for (const [label, value] of entries) { const item = text('div', '', 'transfer-metric'); item.append(text('span', label), text('b', value)); metricsRoot.append(item); }
+    metricsRoot.append(text('p', '时间来自应用端实际测量；正文接收包含接收限速等待，不等同于网络 RTT。各阶段口径见使用指南。', 'measurement-note'));
+  }
+  const events = job.events || [], timeline = card.querySelector('.task-timeline'), list = timeline.querySelector('.event-list');
+  timeline.querySelector('summary').textContent = '通信事件时间线 · ' + events.length + ' 条';
+  const eventKey = JSON.stringify(events);
+  if (list.dataset.signature !== eventKey) {
+    list.dataset.signature = eventKey; list.replaceChildren();
+    for (const event of events) {
+      const item = text('li', '', 'event-item'); item.dataset.type = event.type || 'info';
+      const time = text('time', typeof event.elapsed_ms === 'number' ? '+' + (event.elapsed_ms / 1000).toFixed(2) + ' s' : new Date(event.time * 1000).toLocaleTimeString('zh-CN', {hour12: false}));
+      if (event.time) time.dateTime = new Date(event.time * 1000).toISOString();
+      const content = text('div', '', 'event-copy'); content.append(text('b', event.message || stageNames[event.stage] || event.type));
+      if (event.details && Object.keys(event.details).length) content.append(text('small', Object.entries(event.details).map(([key, value]) => key + ': ' + (typeof value === 'object' ? JSON.stringify(value) : value)).join(' · ')));
+      item.append(time, content); list.append(item);
+    }
+    if (!events.length) list.append(text('li', '事件将在任务执行时出现。', 'event-empty'));
+  }
+  renderDiagnosis(card.querySelector('.task-diagnosis'), job.diagnosis);
+}
+function renderDiagnosis(root, diagnosis) {
+  root.hidden = !diagnosis; if (!diagnosis) return;
+  const key = JSON.stringify(diagnosis); if (root.dataset.signature === key) return;
+  root.dataset.signature = key; root.dataset.severity = diagnosis.severity || 'warn'; root.replaceChildren();
+  const heading = text('div', '', 'diagnosis-heading'); heading.append(text('b', '任务诊断'), text('small', new Date(diagnosis.time * 1000).toLocaleTimeString('zh-CN', {hour12: false}) + ' · 当前检查与任务记录'));
+  root.append(heading, text('p', diagnosis.conclusion, 'diagnosis-conclusion'));
+  const checks = text('ul', '', 'diagnosis-checks');
+  for (const check of diagnosis.checks || []) { const item = text('li', '', 'diagnosis-check'); item.dataset.status = check.status; const label = {pass: '通过', fail: '异常', skip: '未检查', warn: '提示'}[check.status] || check.status; item.append(text('span', label, 'check-status'), text('b', check.name), text('small', check.detail)); checks.append(item); }
+  root.append(checks);
+  if (diagnosis.suggestions?.length) { const suggestions = text('ul', '', 'diagnosis-suggestions'); for (const message of diagnosis.suggestions) suggestions.append(text('li', message)); root.append(text('b', '建议下一步', 'suggestion-title'), suggestions); }
+  root.append(text('p', '诊断反映检查时的服务状态与本任务记录；不能仅凭连接失败确定物理链路或防火墙原因。', 'measurement-note'));
+}
+async function diagnoseJob(id) {
+  if (diagnosingJobs.has(id)) return; diagnosingJobs.add(id); updateControls();
+  try {
+    const response = await api('diagnose', {id}), card = $('job-' + id);
+    const job = snapshot.jobs.find(item => item.id === id); if (job) job.diagnosis = response.diagnosis;
+    if (card) renderDiagnosis(card.querySelector('.task-diagnosis'), response.diagnosis);
+    notice('任务诊断完成，查看检查依据与下一步建议。'); await refresh(true);
+  } catch (error) { notice(error.message, true); }
+  finally { diagnosingJobs.delete(id); updateControls(); }
+}
+async function controlService(action) {
+  if (serviceBusy) return; serviceBusy = true; updateControls();
+  try {
+    await api('service', {action});
+    notice(action === 'stop' ? '文件服务已停止，现有接收连接会关闭。开启自动恢复的任务将等待重试。' : '文件服务已启动，等待中的任务会在下一次尝试时连接。');
+    await refresh(true);
+  } catch (error) { notice(error.message, true); }
+  finally { serviceBusy = false; updateControls(); }
+}
+$('service-start').onclick = () => controlService('start'); $('service-stop').onclick = () => controlService('stop');
 function selectFilter(value) {
   jobFilter = value;
   for (const button of document.querySelectorAll('[data-filter]')) {
@@ -298,9 +403,12 @@ function refresh(force = false) {
 async function loadSnapshot() {
   try {
     const next = await api('status'), recovering = initialized && !online; snapshot = next; online = true;
-    $('connection').textContent = '● 本机服务已就绪'; $('connection').dataset.state = 'online';
-    $('service').textContent = '文件服务 · 127.0.0.1:' + snapshot.service.address[1];
-    if ($('filtertext')) $('filtertext').textContent = 'tcp.port == ' + snapshot.service.address[1];
+    $('connection').textContent = '● 控制台已连接'; $('connection').dataset.state = 'online';
+    const address = snapshot.service?.address;
+    $('service').textContent = snapshot.service?.running ? '文件服务在线 · ' + address[0] + ':' + address[1] : '文件服务已停止 · 控制台保持连接';
+    $('service').dataset.state = snapshot.service?.running ? 'online' : 'stopped';
+    if ($('service-state')) { $('service-state').textContent = snapshot.service?.running ? '文件服务正在监听' : '文件服务已停止'; $('service-state').dataset.state = snapshot.service?.running ? 'online' : 'stopped'; }
+    if ($('filtertext')) $('filtertext').textContent = address ? 'tcp.port == ' + address[1] : '等待服务就绪';
     const ids = new Set(snapshot.jobs.map(j => j.id));
     for (const card of document.querySelectorAll('#jobs .task')) if (!ids.has(card.id.slice(4))) card.remove();
     for (const job of snapshot.jobs) {
@@ -322,13 +430,13 @@ async function loadSnapshot() {
     renderReceived(); updateOverview(); applyFilter();
     if (recovering) notice('后端连接已恢复，页面已更新。'); initialized = true;
   } catch (error) {
-    if (online) notice('后端连接中断。请检查启动平台的命令窗口，连接恢复后页面会自动更新。', true);
-    online = false; $('connection').textContent = '本地后端未连接'; $('connection').dataset.state = 'offline';
+    if (online) notice('控制台连接中断，当前内容可能已过期。恢复连接后会自动更新。', true);
+    online = false; $('connection').textContent = '控制台未连接 · 数据可能已过期'; $('connection').dataset.state = 'offline';
   } finally { updateControls(); }
 }
 async function importFile(file) {
   if (uploading || demoBusy) { notice('请等待当前文件导入完成。', true); return; }
-  if (!online) { notice('请先启动 Python 后端，等待右上角显示“本机服务已就绪”。', true); return; }
+  if (!online) { notice('请先启动 Python 后端，等待右上角显示“控制台已连接”。', true); return; }
   if (file.size > 512 * 1048576) { $('file').value = ''; notice('文件不得超过 512 MiB，请选择更小的文件。', true); return; }
   uploading = true; updateControls(); $('uploadprogress').textContent = '正在导入 ' + file.name + '…';
   try {
@@ -365,13 +473,16 @@ $('demo').onclick = async () => {
   await act(async () => { await api('demo', {}); notice('8 MiB 演示文件已准备好，点击它旁边的“传输 / 续传”。'); });
   demoBusy = false; updateControls();
 };
-$('profile').onchange = () => {
-  if ($('profilehint')) {
-    const interrupt = $('profile').value === 'interrupt'; $('profilehint').dataset.tone = interrupt ? 'warning' : 'info';
-    $('profilehint').textContent = interrupt ? '中断演示已开启：接收约一半剩余数据后主动断开。出现“中断 / 失败”是预期结果，再点任务上的“继续传输”。' :
-      '正常接收；若存在此文件的有效断点，将从该位置继续。文件完成后校验整个文件的 SHA-256。';
-  }
-}; $('profile').onchange();
+function updateProfileHint() {
+  const mode = $('profile').value, auto = $('auto-retry').checked;
+  $('profilehint').dataset.tone = mode === 'normal' ? 'info' : 'warning';
+  $('profilehint').textContent = mode === 'corrupt' ?
+    '受控校验实验：发送时改变一个数据字节，保留原摘要；源文件不修改，校验失败的成果不会发布，也不会自动重试。' :
+    mode === 'interrupt' ? (auto ? '首次接收约一半剩余内容后实际断开；等待后自动建立新连接，从断点恢复，并校验整个文件。' :
+    '接收约一半剩余内容后实际断开，保留断点。请在任务中点击“继续传输”。') :
+    '完整接收并核对 SHA-256；存在有效部分文件时，从已有断点继续。' + (auto ? '连接异常时自动尝试恢复。' : '连接异常后由你手动继续。');
+}
+$('profile').onchange = updateProfileHint; $('auto-retry').onchange = updateProfileHint; updateProfileHint();
 $('scenario').onchange = updateScenario;
 for (const button of document.querySelectorAll('[data-scenario]')) button.onclick = () => { $('scenario').value = button.dataset.scenario; updateScenario(); };
 updateScenario();
@@ -381,7 +492,7 @@ $('experiment').onclick = async () => {
   if (!Number.isInteger(clients) || clients < 1 || clients > 10) { $('clients').reportValidity(); notice('并发客户端必须为 1–10 的整数。', true); return; }
   experimentBusy = true; updateControls();
   await act(async () => {
-    await api('jobs', {kind: 'experiment', scenario: $('scenario').value, clients});
+    await createJob({kind: 'experiment', scenario: $('scenario').value, clients});
     notice('实验已启动，正在收集 TCP、UDP 和 DNS 观测。完成后下方结果会自动更新。');
   });
   experimentBusy = false; updateControls();
@@ -412,7 +523,7 @@ $('historybutton').onclick = async () => {
 };
 $('export').onclick = () => {
   const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot.jobs, null, 2)], {type: 'application/json'}));
-  const link = document.createElement('a'); link.href = url; link.download = 'socketlab-v2-tasks.json'; link.click();
+  const link = document.createElement('a'); link.href = url; link.download = 'socketlab-v3-tasks.json'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000); notice('已请求浏览器下载本次任务 JSON，可在下载列表中查看。');
 };
 if ($('copyfilter')) $('copyfilter').onclick = async () => {
